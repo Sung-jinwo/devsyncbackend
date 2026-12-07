@@ -1,0 +1,20 @@
+# Build output: Railpack recompila desde el código fuente
+target/
+
+# VCS e IDE
+.git/
+.gitignore
+.idea/
+.vscode/
+.settings/
+.classpath
+.project
+*.iml
+*.iws
+*.ipr
+
+# Documentación y logs
+docs/
+README.md
+HELP.md
+*.log

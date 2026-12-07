@@ -1,0 +1,13 @@
+# Configuración de build/deploy para Railway (Railpack detecta Maven + Java 21 solo).
+# Variables requeridas en el servicio (sin puntos en el nombre):
+#   DB_URL, DB_USERNAME, DB_PASSWORD, JWT_SECRET (>= 32 bytes), JWT_ISSUER, JWT_TTL
+
+[build]
+builder = "RAILPACK"
+
+[deploy]
+startCommand = "java -Dserver.port=$PORT -XX:MaxRAMPercentage=75.0 -jar target/*.jar"
+healthcheckPath = "/actuator/health"
+healthcheckTimeout = 300
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 10
