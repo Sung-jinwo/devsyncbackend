@@ -9,8 +9,8 @@ Este repositorio contiene **solo el backend**. La interfaz web que lo consume es
 | **Stack** | Java 21 · Spring Boot 4.2 (Web MVC) · Spring Security 7 · Spring Data JPA · Flyway · PostgreSQL |
 | **Documentación API** | OpenAPI 3 en `/v3/api-docs` · Swagger UI en `/swagger-ui.html` |
 | **Formato de errores** | Problem Details (`application/problem+json`) con un `code` estable |
-| **Pruebas** | JUnit 5 + MockMvc + AssertJ · 13 clases (`*Test`, `*IT`) |
-| **IA** | Adaptador local determinista detrás del puerto `AiAssistant`; sin dependencias de proveedores externos |
+| **Pruebas** | JUnit 5 + MockMvc + AssertJ · 16 clases (`*Test`, `*IT`) |
+| **IA** | Puerto `AiAssistant` con adaptador local determinista por defecto y adaptador semántico opcional (embeddings + LLM) activable por configuración |
 
 ---
 
@@ -51,7 +51,7 @@ com.devsync
 ├── task/            Tareas, dependencias, bloqueos, actividad y duplicados
 ├── daily/           Actualizaciones diarias y resúmenes
 ├── decision/        Decisiones técnicas (ADR)
-└── ai/              Puerto del asistente y adaptador local determinista
+└── ai/              Puerto del asistente, adaptador determinista y adaptador semántico opcional
 ```
 
 | Capa | Contenido |
@@ -82,7 +82,7 @@ Cliente  ──▶  SecurityFilterChain   (JWT Bearer → Authentication con ROL
 - **Autenticación**: `Authorization: Bearer <token>` contra un JWT firmado con HMAC-SHA256. La claim `role` se convierte en autoridad `ROLE_<ROL>`. La sesión es **stateless** (sin cookies de servidor).
 - **Autorización**: primero por rol global (`ADMIN` / `LEAD` / `DEVELOPER`), después por **membresía** del proyecto y política del caso de uso. Un `ADMIN` tiene acceso a todo.
 - **Puertos**: `TaskService` no consulta la tabla de decisiones ni la de dailies; pide contexto a `DecisionContextDirectory` / `DailyContextDirectory`. Eso permite sustituir la persistencia o añadir otro proveedor sin tocar los casos de uso.
-- **IA**: `AiAssistant` es una interfaz; la implementación actual (`LocalDeterministicAiAssistant`) es local y determinista. Ningún caso de uso depende de un SDK remoto, así que las pruebas y las demos no necesitan credenciales.
+- **IA**: `AiAssistant` es una interfaz con dos adaptadores. `LocalDeterministicAiAssistant` es el valor por defecto: retrieval léxico, sin red ni credenciales. `OpenAiSemanticAiAssistant` se activa con `AI_PROVIDER=openai`, rankea el contexto ya autorizado por similitud coseno de embeddings y redacta la respuesta con un LLM; ante cualquier fallo del proveedor delega en el determinista. La detección de duplicados y el resumen de dailies siguen siendo deterministas en ambos casos.
 
 ### Esquema de base de datos
 
@@ -261,6 +261,14 @@ Todas las variables tienen valor por defecto, así que la API arranca sin config
 | `JWT_ISSUER` | `devsync` | Emisor del JWT. |
 | `JWT_TTL` | `PT8H` | Vigencia del token. |
 | `devsync.demo.password` | `DevSync12345!` | Contraseña de la siembra del perfil `demo`. |
+| `AI_PROVIDER` | `local` | `local` (retrieval léxico, sin red) u `openai` (embeddings + LLM). |
+| `AI_BASE_URL` | `https://api.openai.com/v1` | Endpoint compatible con la API de OpenAI. |
+| `AI_API_KEY` | vacío | Clave del proveedor. Sin clave, `openai` degrada al adaptador determinista. |
+| `AI_EMBEDDING_MODEL` | `text-embedding-3-small` | Modelo de embeddings para el ranking. |
+| `AI_CHAT_MODEL` | `gpt-4o-mini` | Modelo que redacta la respuesta. |
+| `AI_TOP_K` | `5` | Número máximo de fuentes tras el ranking. |
+| `AI_MIN_SCORE` | `0.2` | Similitud coseno mínima para considerar una fuente. |
+| `AI_MAX_CONTEXT_ITEMS` | `100` | Tope de items de contexto enviados al proveedor. |
 
 > En producción: `JWT_SECRET` propio de 32+ bytes, `secure` en la configuración de despliegue y base de datos con credenciales gestionadas.
 
@@ -288,7 +296,7 @@ Flyway aplica `src/main/resources/db/migration/V1__create_devsync_schema.sql` al
 .\mvnw.cmd spring-boot:run "-Dspring-boot.run.profiles=demo"
 ```
 
-Siembra **de forma idempotente** tres usuarios y un proyecto listo para probar:
+Siembra **de forma idempotente** tres usuarios, un proyecto y su contexto listo para usar el asistente:
 
 | Correo | Rol | Puede |
 | --- | --- | --- |
@@ -296,9 +304,33 @@ Siembra **de forma idempotente** tres usuarios y un proyecto listo para probar:
 | `lead@devsync.local` | `LEAD` | Crear proyectos, gestionar miembros y completar tareas. |
 | `developer@devsync.local` | `DEVELOPER` | Crear tareas, dailies y decisiones como miembro del proyecto. |
 
-Contraseña para los tres: `DevSync12345!` (configurable con `devsync.demo.password`). El proyecto `DevSync Demo` ya incluye al líder y al desarrollador como miembros.
+Contraseña para los tres: `DevSync12345!` (configurable con `devsync.demo.password`). El proyecto `DevSync Demo` ya incluye al líder y al desarrollador como miembros, además de:
+
+- **3 decisiones**: base de datos (PostgreSQL), autenticación (JWT) y despliegue (Railway).
+- **5 tareas** con un estado cada una: `PENDING`, `IN_PROGRESS`, `BLOCKED`, `IN_REVIEW` y `COMPLETED`.
+- **2 dailies** (líder y desarrollador) con bloqueo y apoyo.
+
+Con ese contexto, el asistente responde sin cargar nada a mano. Ejemplos que funcionan con el adaptador determinista:
+
+```text
+¿qué base de datos usamos?     → cita la decisión de PostgreSQL
+¿qué bloqueo hay?              → cita el daily con bloqueo
+```
+
+El matcher léxico exige palabras literales (singular y plural se consideran distintas), así que usa los términos que aparecen en el texto de los registros.
 
 > El perfil `demo` **no** se activa por defecto, así que no puede crear usuarios en un entorno real por accidente.
+
+### Asistente semántico opcional
+
+Sin configuración, el asistente usa el adaptador determinista (sin red ni credenciales). Para usar embeddings + LLM basta con definir en el entorno:
+
+```text
+AI_PROVIDER=openai
+AI_API_KEY=sk-...
+```
+
+`AI_BASE_URL` permite apuntar a cualquier API compatible con OpenAI. Si el proveedor falla (clave inválida, timeout, respuesta malformada), la petición **no** devuelve 500: se responde con el adaptador determinista y se registra un `WARN`.
 
 ### Obtener un token
 
@@ -328,7 +360,8 @@ curl.exe http://localhost:8080/api/v1/projects `
 | Integración API | `AuthApiIT`, `ProjectApiIT`, `TaskApiIT`, `DuplicateTaskApiIT`, `DailyApiIT`, `DecisionApiIT`, `AssistantApiIT` | Contratos REST, permisos y reglas de cada capacidad. |
 | Integración transversal | `DevSyncJourneyIT` | Recorrido completo: registro → login → proyecto → tarea → indicadores → OpenAPI. |
 | Esquema | `DatabaseMigrationIT` | Que Flyway crea todas las tablas del MVP. |
-| Datos demo | `DemoDataInitializerIT`, `DemoDataInitializerDisabledIT` | Que la siembra es idempotente y que **no** ocurre sin el perfil `demo`. |
+| Datos demo | `DemoDataInitializerIT`, `DemoDataInitializerDisabledIT` | Que la siembra de usuarios y contexto es idempotente, que el asistente responde y que **no** ocurre sin el perfil `demo`. |
+| Asistente semántico | `OpenAiSemanticAiAssistantTest`, `OpenAiProviderWiringIT` | Ranking por similitud, citación de fuentes, degradación ante fallos del proveedor y selección del adaptador con `AI_PROVIDER=openai`. |
 
 Las pruebas usan **H2 en modo compatible con PostgreSQL** (`MODE=PostgreSQL`) porque el entorno de desarrollo no tiene Docker. Antes de producción conviene ejecutar la migración y la suite contra **PostgreSQL real**.
 
@@ -379,7 +412,7 @@ docs/
 ## Limitaciones conocidas
 
 - **No hay endpoints de edición o borrado** de proyectos y tareas (solo estado, bloqueo y resolución), ni de decisiones técnicas. La API es de un MVP de solo lectura para esos recursos.
-- **El asistente es determinista**: compone la respuesta con el contexto real y devuelve las fuentes, pero no usa un modelo de lenguaje. La sustitución por un proveedor real es cambiar el adaptador de `AiAssistant`.
+- **El asistente determinista no usa un modelo**: por defecto responde combinando el contexto real y devuelve las fuentes, con un matcher léxico sin stemming. Para respuestas redactadas hay que activar `AI_PROVIDER=openai`; sin clave o ante un fallo del proveedor se degrada al determinista.
 - **No hay endpoint de detalle** de proyecto o de tarea: se obtiene la lista y se busca el registro.
 - **Las pruebas corren sobre H2**, no sobre PostgreSQL real, por falta de Docker en el entorno de desarrollo.
 - **Sin CI**: la suite se ejecuta localmente.

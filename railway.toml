@@ -1,6 +1,9 @@
 # Configuración de build/deploy para Railway (Railpack detecta Maven + Java 21 solo).
 # Variables requeridas en el servicio (sin puntos en el nombre):
 #   DB_URL, DB_USERNAME, DB_PASSWORD, JWT_SECRET (>= 32 bytes), JWT_ISSUER, JWT_TTL
+# Opcionales:
+#   SPRING_PROFILES_ACTIVE=demo  -> siembra los datos de demo (idempotente)
+#   DEVSYNC_DEMO_PASSWORD=...    -> contraseña de los usuarios demo
 
 [build]
 builder = "RAILPACK"
